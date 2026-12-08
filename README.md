@@ -1,8 +1,12 @@
-# Dynamic Interlude v0.1.6
+# Dynamic Interlude v0.1.8
 
 A SillyTavern 1.19.0 sister extension to Dynamic Response for **mid-response micro-reactions**.
 
 The roleplay model can call the stealth function tool `request_dynamic_interlude` after writing the prose that happens before the pause. Dynamic Interlude displays a focused player-response dialog.
+
+## v0.1.8 function-tool availability
+
+The tool registers independently of popup startup, retries at APP_READY, CHAT_CHANGED, settings reload, and generation start, and repairs its own missing registry entry without unregistering other tools. Only a valid pending interlude in the current chat or an active continuation suppresses advertisement. Stale pending metadata is not deleted at startup; it does not block a new interlude. The tool remains stealth to avoid automatic follow-up generation, but its schema is advertised to the model normally. UI startup remains isolated until APP_READY, a chat change, or a tool invocation.
 
 ## v0.1.6 message architecture
 

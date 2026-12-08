@@ -81,6 +81,7 @@ function findContinuationTarget() {
 
 function targetStillValid(pending) {
     if (!pending || !currentPendingBelongsHere(pending)) return false;
+    if (pending.targetIndex === null || pending.targetIndex === undefined || pending.targetIndex === '') return false;
     const idx = Number(pending.targetIndex);
     return Number.isInteger(idx) && idx >= 0 && idx < chat.length && chat[idx] && !chat[idx].is_user && !chat[idx].is_system;
 }
@@ -324,7 +325,7 @@ async function openPendingPopup(pending) {
 
 async function showPending(pending = pendingState()) {
     mountReopenButton();
-    if (!pending || !currentPendingBelongsHere(pending)) {
+    if (!pending || !currentPendingBelongsHere(pending) || !targetStillValid(pending)) {
         reopenBtn.hidden = true;
         await dismissPopupSilently();
         lockComposer(false);
@@ -522,8 +523,9 @@ async function resume({ reaction = '', showReaction = true } = {}) {
 }
 
 async function requestDynamicInterlude(args = {}) {
+    if (resumeInFlight) return 'A Dynamic Interlude continuation is already in progress.';
     const existing = pendingState();
-    if (existing && currentPendingBelongsHere(existing)) {
+    if (existing && currentPendingBelongsHere(existing) && targetStillValid(existing)) {
         await showPending(existing);
         return 'A Dynamic Interlude is already waiting for the player.';
     }
@@ -538,16 +540,42 @@ async function requestDynamicInterlude(args = {}) {
         chatId: getCurrentChatId(),
         targetIndex,
     });
+    initializeInterludeUi();
     await writePending(pending);
     await showPending(pending);
     return 'Paused for a brief player reaction.';
 }
 
-let toolRegistered = false;
+let registeredToolManager = null;
+
+// Keep availability separate from the popup/UI boot sequence. A pending
+// interlude from a different chat or with a missing target must not suppress
+// this chat's tool. An active interlude (including resume) still blocks it.
+function hasActiveInterlude() {
+    const pending = pendingState();
+    return Boolean(pending && currentPendingBelongsHere(pending) && targetStillValid(pending));
+}
+
+function shouldRegisterInterlude() {
+    return !resumeInFlight && !hasActiveInterlude();
+}
 
 function registerTool() {
-    if (toolRegistered) return;
-    ToolManager.registerFunctionTool({
+    let manager;
+    try {
+        manager = window.SillyTavern?.getContext?.()?.ToolManager ?? ToolManager;
+    } catch (error) {
+        manager = ToolManager;
+    }
+    if (!manager?.registerFunctionTool) return false;
+    if (registeredToolManager === manager) {
+        // ST exposes the registry as ToolDefinition objects. Check the live
+        // registry so a lost registration can be repaired without touching
+        // other extensions' tools.
+        if (!Array.isArray(manager.tools) || manager.tools.some(tool =>
+            tool.toFunctionOpenAI?.()?.function?.name === TOOL_NAME)) return true;
+    }
+    manager.registerFunctionTool({
         name: TOOL_NAME,
         displayName: 'Dynamic Interlude',
         description: 'Pause the CURRENT assistant response at a natural micro-beat when you need one brief player reaction before immediately continuing the same action or scene. Use this only for quick in-the-moment reactions (for example: a character asks a tiny question mid-action, reaches for the player, reveals something, or gives the player a split-second chance to react while the larger action is still underway). Do NOT use it to end the turn, hand over full scene control, ask broad/open-ended questions, or replace an ordinary response. Write all prose that happens BEFORE the pause first, then call this tool with a short cue telling the player exactly what they can react to. After the player responds, a follow-up assistant message will resume the interrupted action from that exact point without treating it as a scene break.',
@@ -564,11 +592,33 @@ function registerTool() {
         },
         action: requestDynamicInterlude,
         formatMessage: ({ cue }) => `Dynamic Interlude: ${normalizeCue(cue)}`,
-        shouldRegister: () => !pendingState(),
+        shouldRegister: shouldRegisterInterlude,
         stealth: true,
     });
-    toolRegistered = true;
+    registeredToolManager = manager;
+    console.info('[Dynamic Interlude] Function tool registered:', TOOL_NAME);
+    return true;
 }
+
+// Register independently of UI initialization and of APP_READY timing.
+// No popup, composer, chat write, or other extension registration here.
+function ensureInterludeToolRegistered() {
+    try {
+        if (!registerTool()) console.warn('[Dynamic Interlude] ToolManager unavailable');
+    } catch (error) {
+        console.error('[Dynamic Interlude] Function tool registration failed:', error);
+    }
+}
+
+eventSource.on(event_types.APP_READY, ensureInterludeToolRegistered);
+eventSource.on(event_types.CHAT_CHANGED, ensureInterludeToolRegistered);
+if (event_types.GENERATION_STARTED) {
+    eventSource.on(event_types.GENERATION_STARTED, ensureInterludeToolRegistered);
+}
+if (event_types.EXTENSION_SETTINGS_LOADED) {
+    eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, ensureInterludeToolRegistered);
+}
+ensureInterludeToolRegistered();
 
 async function createTestPending() {
     const targetIndex = findContinuationTarget();
@@ -626,23 +676,36 @@ async function restoreForCurrentChat() {
 // Recovery route: on a minimized pending interlude, tapping the locked composer
 // itself reopens the native ST popup. This avoids depending on one floating UI
 // element on mobile browsers.
-document.addEventListener('pointerup', (event) => {
-    const pending = pendingState();
-    if (!pending?.minimized || !currentPendingBelongsHere(pending) || resumeInFlight) return;
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    if (!target.closest('#send_textarea, #send_form')) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void reopenInterlude();
-}, true);
-
-jQuery(async () => {
+let uiInitialized = false;
+function initializeInterludeUi() {
+    if (uiInitialized) return;
     mountReopenButton();
     createSettings();
-    registerTool();
-    await restoreForCurrentChat();
-    eventSource.on(event_types.CHAT_CHANGED, () => void restoreForCurrentChat());
-    eventSource.on(event_types.APP_READY, () => void restoreForCurrentChat());
-    console.info('[Dynamic Interlude] v0.1.6 loaded — cadence-safe user-message interlude mode');
-});
+    document.addEventListener('pointerup', (event) => {
+        const pending = pendingState();
+        if (!pending?.minimized || !currentPendingBelongsHere(pending) || !targetStillValid(pending) || resumeInFlight) return;
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        if (!target.closest('#send_textarea, #send_form')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void reopenInterlude();
+    }, true);
+    uiInitialized = true;
+}
+
+async function bootInterludeUi() {
+    try {
+        initializeInterludeUi();
+        await restoreForCurrentChat();
+    } catch (error) {
+        console.error('[Dynamic Interlude] UI initialization failed:', error);
+    }
+}
+
+// Keep v0.1.7 startup isolation: no jQuery-ready UI or chat writes.
+// If APP_READY was already emitted, CHAT_CHANGED or a tool invocation can
+// initialize the UI later, independently of the already-registered tool.
+eventSource.on(event_types.APP_READY, bootInterludeUi);
+eventSource.on(event_types.CHAT_CHANGED, bootInterludeUi);
+console.info('[Dynamic Interlude] v0.1.8 loaded — independent function-tool registration');
