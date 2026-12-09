@@ -16,7 +16,6 @@ import {
 } from '../../../../script.js';
 import { eventSource, event_types } from '../../../../scripts/events.js';
 import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../../scripts/popup.js';
-import { ToolManager } from '../../../../scripts/tool-calling.js';
 import {
     TOOL_NAME,
     META_KEY,
@@ -29,6 +28,12 @@ import {
     decorateInterludeMessage,
     isInterludeMessage,
     makePending,
+    CALL_KEY,
+    makeCallRecord,
+    appendCallRecord,
+    getVisibleCallRecords,
+    callSummaryText,
+    callSignature,
 } from './core.js';
 
 const REOPEN_ID = 'dynamic-interlude-reopen';
@@ -522,12 +527,91 @@ async function resume({ reaction = '', showReaction = true } = {}) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Visible tool-call record.
+//
+// request_dynamic_interlude is a *stealth* tool: SillyTavern shows nothing for it
+// except a toast that disappears as soon as the action returns, and it must stay
+// stealth, because a non-stealth tool makes the host save a "Tool calls" system
+// message and immediately re-run Generate() (up to its recursion limit) while the
+// player is still reading the popup. So the call is made visible here instead: a
+// collapsible block in the same style as the host's native "Tool calls" block,
+// attached to the interrupted assistant message. It is stored in that message's
+// `extra` (never `mes`, never a new chat entry), so chat indices, Continue and the
+// prompt sent to the model are unaffected.
+// ---------------------------------------------------------------------------
+const CALL_BLOCK_CLASS = 'dynamic-interlude-call';
+
+function renderCallBlock(messageIndex) {
+    const messageElement = document.querySelector(`#chat .mes[mesid="${messageIndex}"]`);
+    if (!messageElement) return;
+
+    const calls = getVisibleCallRecords(chat[messageIndex]);
+    const existing = messageElement.querySelector(`.${CALL_BLOCK_CLASS}`);
+    const signature = callSignature(calls);
+
+    if (!calls.length) {
+        existing?.remove();
+        return;
+    }
+    if (existing?.dataset.signature === signature) return;
+
+    const details = document.createElement('details');
+    details.className = CALL_BLOCK_CLASS;
+    details.dataset.signature = signature;
+    if (existing?.open) details.open = true;
+
+    const summary = document.createElement('summary');
+    summary.textContent = callSummaryText(calls);
+
+    // textContent only: the cue is model-written text and must never be parsed as HTML.
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.className = 'language-json';
+    code.textContent = JSON.stringify(calls, null, 2);
+    pre.append(code);
+    details.append(summary, pre);
+
+    existing?.remove();
+    const anchor = messageElement.querySelector('.mes_text');
+    if (anchor) anchor.after(details);
+    else (messageElement.querySelector('.mes_block') || messageElement).append(details);
+}
+
+function renderAllCallBlocks() {
+    for (const element of document.querySelectorAll('#chat .mes[mesid]')) {
+        const index = Number(element.getAttribute('mesid'));
+        if (Number.isInteger(index) && index >= 0 && index < chat.length) renderCallBlock(index);
+    }
+}
+
+let callRenderQueued = false;
+function scheduleCallRender() {
+    if (callRenderQueued) return;
+    callRenderQueued = true;
+    setTimeout(() => {
+        callRenderQueued = false;
+        try { renderAllCallBlocks(); } catch (error) { console.warn('[Dynamic Interlude] Could not render tool-call record:', error); }
+    }, 50);
+}
+
+/** Stores the call on the interrupted assistant message (caller saves the chat). */
+function recordToolCall(targetIndex, { id = null, cue, result, error = false }) {
+    const message = chat[targetIndex];
+    if (!message) return;
+    appendCallRecord(message, makeCallRecord({ id, cue, result, error, swipeId: message.swipe_id ?? 0 }));
+    try { renderCallBlock(targetIndex); } catch (e) { console.warn('[Dynamic Interlude] Could not render tool-call record:', e); }
+}
+
 async function requestDynamicInterlude(args = {}) {
     if (resumeInFlight) return 'A Dynamic Interlude continuation is already in progress.';
     const existing = pendingState();
     if (existing && currentPendingBelongsHere(existing) && targetStillValid(existing)) {
+        const result = 'A Dynamic Interlude is already waiting for the player.';
+        recordToolCall(Number(existing.targetIndex), { id: existing.id, cue: args.cue, result });
+        await saveChatConditional();
         await showPending(existing);
-        return 'A Dynamic Interlude is already waiting for the player.';
+        return result;
     }
 
     const targetIndex = findContinuationTarget();
@@ -541,44 +625,32 @@ async function requestDynamicInterlude(args = {}) {
         targetIndex,
     });
     initializeInterludeUi();
-    await writePending(pending);
+    const result = 'Paused for a brief player reaction.';
+    recordToolCall(targetIndex, { id: pending.id, cue: pending.cue, result });
+    await writePending(pending); // saves the chat, including the call record on the target message
     await showPending(pending);
-    return 'Paused for a brief player reaction.';
+    return result;
 }
 
-let registeredToolManager = null;
-
-// Keep availability separate from the popup/UI boot sequence. A pending
-// interlude from a different chat or with a missing target must not suppress
-// this chat's tool. An active interlude (including resume) still blocks it.
-function hasActiveInterlude() {
-    const pending = pendingState();
-    return Boolean(pending && currentPendingBelongsHere(pending) && targetStillValid(pending));
-}
-
-function shouldRegisterInterlude() {
-    return !resumeInFlight && !hasActiveInterlude();
-}
-
-function registerTool() {
-    let manager;
+// Same native registration lifecycle as RST and Memory Loom. No registry
+// inspection, generation hooks, fallback manager, or request mutation.
+function registerInterludeTool() {
+    let ToolManager;
     try {
-        manager = window.SillyTavern?.getContext?.()?.ToolManager ?? ToolManager;
-    } catch (error) {
-        manager = ToolManager;
+        ToolManager = window.SillyTavern?.getContext()?.ToolManager;
+    } catch (e) { /* fall through */ }
+    if (!ToolManager?.registerFunctionTool) {
+        console.warn('[Dynamic Interlude] ToolManager unavailable — ST version may not support function tools');
+        return;
     }
-    if (!manager?.registerFunctionTool) return false;
-    if (registeredToolManager === manager) {
-        // ST exposes the registry as ToolDefinition objects. Check the live
-        // registry so a lost registration can be repaired without touching
-        // other extensions' tools.
-        if (!Array.isArray(manager.tools) || manager.tools.some(tool =>
-            tool.toFunctionOpenAI?.()?.function?.name === TOOL_NAME)) return true;
-    }
-    manager.registerFunctionTool({
+
+    try { ToolManager.unregisterFunctionTool(TOOL_NAME); } catch (e) {}
+
+    ToolManager.registerFunctionTool({
         name: TOOL_NAME,
         displayName: 'Dynamic Interlude',
         description: 'Pause the CURRENT assistant response at a natural micro-beat when you need one brief player reaction before immediately continuing the same action or scene. Use this only for quick in-the-moment reactions (for example: a character asks a tiny question mid-action, reaches for the player, reveals something, or gives the player a split-second chance to react while the larger action is still underway). Do NOT use it to end the turn, hand over full scene control, ask broad/open-ended questions, or replace an ordinary response. Write all prose that happens BEFORE the pause first, then call this tool with a short cue telling the player exactly what they can react to. After the player responds, a follow-up assistant message will resume the interrupted action from that exact point without treating it as a scene break.',
+        stealth: true,
         parameters: {
             type: 'object',
             properties: {
@@ -588,37 +660,15 @@ function registerTool() {
                 },
             },
             required: ['cue'],
-            additionalProperties: false,
         },
-        action: requestDynamicInterlude,
+        action: async (args) => {
+            return await requestDynamicInterlude(args);
+        },
         formatMessage: ({ cue }) => `Dynamic Interlude: ${normalizeCue(cue)}`,
-        shouldRegister: shouldRegisterInterlude,
-        stealth: true,
+        shouldRegister: () => !resumeInFlight,
     });
-    registeredToolManager = manager;
-    console.info('[Dynamic Interlude] Function tool registered:', TOOL_NAME);
-    return true;
+    console.log('[Dynamic Interlude] Function tool registered: request_dynamic_interlude');
 }
-
-// Register independently of UI initialization and of APP_READY timing.
-// No popup, composer, chat write, or other extension registration here.
-function ensureInterludeToolRegistered() {
-    try {
-        if (!registerTool()) console.warn('[Dynamic Interlude] ToolManager unavailable');
-    } catch (error) {
-        console.error('[Dynamic Interlude] Function tool registration failed:', error);
-    }
-}
-
-eventSource.on(event_types.APP_READY, ensureInterludeToolRegistered);
-eventSource.on(event_types.CHAT_CHANGED, ensureInterludeToolRegistered);
-if (event_types.GENERATION_STARTED) {
-    eventSource.on(event_types.GENERATION_STARTED, ensureInterludeToolRegistered);
-}
-if (event_types.EXTENSION_SETTINGS_LOADED) {
-    eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, ensureInterludeToolRegistered);
-}
-ensureInterludeToolRegistered();
 
 async function createTestPending() {
     const targetIndex = findContinuationTarget();
@@ -705,7 +755,30 @@ async function bootInterludeUi() {
 
 // Keep v0.1.7 startup isolation: no jQuery-ready UI or chat writes.
 // If APP_READY was already emitted, CHAT_CHANGED or a tool invocation can
-// initialize the UI later, independently of the already-registered tool.
+// initialize the UI later, independently of normal tool registration.
 eventSource.on(event_types.APP_READY, bootInterludeUi);
 eventSource.on(event_types.CHAT_CHANGED, bootInterludeUi);
-console.info('[Dynamic Interlude] v0.1.8 loaded — independent function-tool registration');
+// Re-attach the visible tool-call record whenever the host (re)renders messages.
+// Handlers only run on events, never at load, so startup isolation is unchanged.
+for (const type of [
+    event_types.CHAT_CHANGED,
+    event_types.CHAT_LOADED,
+    event_types.MORE_MESSAGES_LOADED,
+    event_types.CHARACTER_MESSAGE_RENDERED,
+    event_types.USER_MESSAGE_RENDERED,
+    event_types.MESSAGE_UPDATED,
+    event_types.MESSAGE_SWIPED,
+    event_types.MESSAGE_DELETED,
+]) {
+    if (type) eventSource.on(type, scheduleCallRender);
+}
+// Match peer extensions: register once in the ordinary jQuery-ready lifecycle.
+// UI restoration remains deferred to avoid the earlier startup coexistence issue.
+jQuery(() => {
+    try {
+        registerInterludeTool();
+    } catch (error) {
+        console.error('[Dynamic Interlude] Tool registration failed:', error);
+    }
+});
+console.info('[Dynamic Interlude] v0.1.11 loaded — native peer-pattern function tool + visible call record');

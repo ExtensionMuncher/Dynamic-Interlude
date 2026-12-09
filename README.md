@@ -1,16 +1,39 @@
-# Dynamic Interlude v0.1.8
+# Dynamic Interlude
 
-A SillyTavern 1.19.0 sister extension to Dynamic Response for **mid-response micro-reactions**.
+Dynamic Interlude is a standalone SillyTavern extension for brief, player-controlled reactions **inside an assistant response**. When a scene reaches a natural micro-beat, the model can pause the current action, ask for one quick reaction, and then continue from the same point without turning the pause into a full scene break.
 
-The roleplay model can call the stealth function tool `request_dynamic_interlude` after writing the prose that happens before the pause. Dynamic Interlude displays a focused player-response dialog.
+It is designed for moments such as a character reaching for the player, asking a tiny question mid-action, revealing something that invites an immediate response, or giving the player a split-second chance to react before the larger action continues.
 
-## v0.1.8 function-tool availability
+## Requirements
 
-The tool registers independently of popup startup, retries at APP_READY, CHAT_CHANGED, settings reload, and generation start, and repairs its own missing registry entry without unregistering other tools. Only a valid pending interlude in the current chat or an active continuation suppresses advertisement. Stale pending metadata is not deleted at startup; it does not block a new interlude. The tool remains stealth to avoid automatic follow-up generation, but its schema is advertised to the model normally. UI startup remains isolated until APP_READY, a chat change, or a tool invocation.
+- SillyTavern 1.19.0
+- A model and connection profile that support SillyTavern function tools
+- No required companion extensions
 
-## v0.1.6 message architecture
+## How it works
 
-A submitted reaction is now stored as a **real SillyTavern user-role message** rather than HTML embedded inside the interrupted assistant message. The persistent history is therefore:
+1. The model writes everything that happens before the pause.
+2. It calls the stealth function tool `request_dynamic_interlude` with a concise player-facing cue.
+3. Dynamic Interlude opens a native SillyTavern popup for the player's reaction.
+4. The player can submit a reaction, skip the reaction, or minimize the popup.
+5. SillyTavern immediately continues the interrupted action using the appropriate continuation path.
+
+The model is instructed to use the tool only for short, in-the-moment reactions. It is not intended to end an ordinary response, hand over an entire scene, or replace a normal user turn.
+
+## Player controls
+
+- **Send Interlude** stores the reaction as a genuine, compact user-role message and starts a fresh assistant continuation.
+- **Skip & Continue** adds no artificial user message and resumes the interrupted assistant message through SillyTavern's native Continue path.
+- **Minimize** preserves the pending interlude and its draft. Use the floating **Tap to respond** control—or tap the locked composer—to reopen it.
+
+The extension settings panel also provides:
+
+- **Test interlude popup** to preview the interaction against the current assistant message.
+- **Clear pending interlude** to recover from an obsolete or unwanted pending prompt.
+
+## Chat history and model context
+
+A submitted reaction is stored in real chat history as a user-role message:
 
 ```text
 ASSISTANT: interrupted prose—
@@ -18,22 +41,35 @@ USER:      brief interlude reaction
 ASSISTANT: —seamless continuation
 ```
 
-The user message is compactly styled and tagged with `message.extra.type = "dynamic_interlude"`, but its `mes` field contains only the user's actual reaction. Future generations therefore see it permanently and correctly as user-authored context.
+The reaction is tagged as a Dynamic Interlude message for compact display, but its model-visible content remains exactly what the player wrote. It does not emit SillyTavern's ordinary `MESSAGE_SENT` event, so cadence-driven extensions are not triggered halfway through the interrupted action. Later history scans can still read the reaction as ordinary user-authored evidence.
 
-Unlike an ordinary full user turn, the micro-message is inserted without emitting SillyTavern's normal `MESSAGE_SENT` lifecycle event. This prevents cadence-driven extensions such as RST from firing a sidecar scan halfway through an interrupted action. The message remains in chat history, so later RST/Memory Loom/NWST history scans can still read it as ordinary user-authored evidence.
+For the continuation immediately after a submitted reaction, Dynamic Interlude adds a temporary depth-zero system instruction that tells the model to resume without restarting, recapping, or speaking for the player. The instruction is removed after generation.
 
-For the one generation immediately after the micro-reaction, Dynamic Interlude injects a temporary depth-zero **system** instruction telling the model to resume the interrupted action without restarting, recapping, or speaking for the user. That instruction is removed immediately after generation.
+## Visible tool-call record
 
-If continuation fails, retry edits/reuses the same interlude user message instead of duplicating it. **Skip & Continue** creates no artificial user message and retains SillyTavern's native Continue path.
+The tool remains stealth because a normal non-stealth tool result would make SillyTavern perform its own follow-up generation while the player is still responding. Dynamic Interlude instead places a collapsible **Tool calls: Dynamic Interlude** record under the interrupted assistant message.
 
-## Install
+The record shows the tool name, model-written cue, and result. It remains visible after sending, skipping, reloading, or re-rendering the chat. It is stored in the interrupted assistant message's metadata—not its text—so it does not create a new chat entry, alter message indices, or enter the model prompt. Model-written text is rendered as plain text rather than HTML.
 
-Extract the ZIP and place the contained `Dynamic-Interlude` folder at:
+## Installation
 
-`SillyTavern/data/<your-user>/extensions/Dynamic-Interlude/`
+1. Download the ZIP from the latest GitHub release.
+2. Extract it into your SillyTavern user extensions directory:
 
-The final path must contain `Dynamic-Interlude/manifest.json` directly. Restart SillyTavern and refresh the browser.
+   ```text
+   SillyTavern/data/<your-user>/extensions/Dynamic-Interlude/
+   ```
 
-## Mobile UI
+3. Confirm that the final path contains `Dynamic-Interlude/manifest.json` directly.
+4. Restart SillyTavern and refresh the browser.
 
-v0.1.6 retains the v0.1.4 mobile repair: the active interlude uses SillyTavern 1.19.0's own `Popup` class / `<dialog>` top layer. When minimized, the reopen pill is body-level and tapping the locked composer also reopens the interlude.
+## Troubleshooting
+
+- **The tool never appears:** confirm that the extension is enabled and the active model/connection supports function tools, then restart SillyTavern.
+- **A minimized prompt seems missing:** tap the **Tap to respond** control or the locked composer.
+- **A stale prompt blocks the composer:** use **Clear pending interlude** in the extension settings.
+- **Continuation fails:** verify that the active backend is connected, then reopen the interlude and try again. A retry reuses the existing interlude message instead of creating a duplicate.
+
+## License
+
+See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

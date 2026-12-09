@@ -207,3 +207,39 @@
         resize: none;
     }
 }
+
+/* v0.1.11 — visible record of the (stealth) request_dynamic_interlude tool call.
+ * Mirrors the host's native collapsible "Tool calls" block; attached to the
+ * interrupted assistant message, outside .mes_text. */
+.mes .dynamic-interlude-call {
+    margin: 8px 0 2px;
+    padding: 4px 10px;
+    font-size: .82rem;
+    line-height: 1.4;
+    opacity: .85;
+    border-left: 3px solid var(--SmartThemeQuoteColor, #888);
+    border-radius: 6px;
+    background: rgba(127, 127, 127, .12);
+}
+
+.mes .dynamic-interlude-call summary {
+    cursor: pointer;
+    user-select: none;
+    font-weight: 600;
+}
+
+.mes .dynamic-interlude-call pre {
+    margin: 6px 0 2px;
+    max-height: 14em;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.mes .dynamic-interlude-call pre code {
+    display: block;
+    padding: 0;
+    background: transparent;
+    white-space: pre-wrap;
+    font-size: .78rem;
+}

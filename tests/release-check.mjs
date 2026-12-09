@@ -17,12 +17,17 @@ const hostScript = fs.readFileSync(path.join(host, 'public', 'script.js'), 'utf8
 const checks = [];
 function check(name, fn) { fn(); checks.push(name); }
 
-check('manifest version 0.1.8', () => assert.equal(manifest.version, '0.1.8'));
+check('manifest version 0.1.11', () => assert.equal(manifest.version, '0.1.11'));
 check('manifest entry files exist', () => { assert.ok(fs.existsSync(path.join(root, manifest.js))); assert.ok(fs.existsSync(path.join(root, manifest.css))); });
 check('index syntax', () => execFileSync(process.execPath, ['--check', path.join(root, 'index.js')], { stdio: 'pipe' }));
 check('core syntax', () => execFileSync(process.execPath, ['--check', path.join(root, 'core.js')], { stdio: 'pipe' }));
 check('tool name', () => assert.match(core, /request_dynamic_interlude/));
 check('stealth tool', () => assert.match(src, /stealth:\s*true/));
+check('tool is never made non-stealth (host would re-run Generate while the popup waits)', () => assert.doesNotMatch(src, /stealth:\s*false/));
+check('tool call is made visible via a record on the interrupted assistant message', () => { assert.match(src, /recordToolCall\(targetIndex/); assert.match(src, /appendCallRecord\(message/); assert.match(src, /dynamic-interlude-call/); });
+check('call record is rendered with textContent only (cue is model-written)', () => { assert.match(src, /code\.textContent = JSON\.stringify\(calls/); assert.doesNotMatch(src, /innerHTML\s*=\s*[^;]*calls/); });
+check('call record never adds a chat entry or uses the host tool-invocation message shape', () => { assert.doesNotMatch(src, /tool_invocations|saveFunctionToolInvocations|TOOL_CALLS_PERFORMED/); });
+check('call record re-attaches on host render events', () => { assert.match(src, /event_types\.CHARACTER_MESSAGE_RENDERED/); assert.match(src, /event_types\.MESSAGE_SWIPED/); assert.match(css, /\.dynamic-interlude-call/); });
 check('tool description is explicitly mid-response', () => assert.match(src, /CURRENT assistant response/));
 check('tool description forbids turn ending', () => assert.match(src, /Do NOT use it to end the turn/));
 
@@ -63,7 +68,7 @@ if (fs.existsSync(path.join(rstRoot, 'manifest.json'))) {
     check('RST coexistence fixture present', () => assert.match(rstManifest.display_name, /Relationship Stat Tracker/));
     check('DI loads after RST in supplied host', () => assert.ok(Number(manifest.loading_order) > Number(rstManifest.loading_order)));
     check('RST future scans accept dynamic_interlude history as narrative', () => assert.doesNotMatch('dynamic_interlude', /(tool|function|tracker|summary|summarized|utility|extension|injection|prompt|context)/));
-    check('DI does not unregister tools during startup', () => assert.doesNotMatch(src, /unregisterFunctionTool/));
+    check('DI unregisters only its own stale definition', () => { assert.equal((src.match(/unregisterFunctionTool\(/g) || []).length, 1); assert.match(src, /ToolManager\.unregisterFunctionTool\(TOOL_NAME\)/); });
 }
 
 console.log(`${checks.length}/${checks.length} release checks passed`);
